@@ -92,20 +92,20 @@ network calls, no live tenant.
 
 ```bash
 # 1. Generate synthetic logs (JSONL by default; --format json also works)
-python -m src.simulator --seed 42 --output logs.jsonl
+python3 -m src.simulator --seed 42 --output logs.jsonl
 
 # 2. Run the detections over them
-python -m src.detector logs.jsonl
+python3 -m src.detector logs.jsonl
 
 # …or do both in one step (seed 42, attacks planted):
-python -m src.detector --demo
+python3 -m src.detector --demo
 
 # Benign-only data (should produce zero findings):
-python -m src.simulator --seed 42 --benign-only --output benign.jsonl
-python -m src.detector benign.jsonl
+python3 -m src.simulator --seed 42 --benign-only --output benign.jsonl
+python3 -m src.detector benign.jsonl
 
 # Tests
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 With the default seed the demo produces 228 events (200 benign + 28 planted)
@@ -156,3 +156,7 @@ Session Cookie (how the token is often obtained).
 - **No fabricated metrics.** The only numbers claimed here are the ones the
   code produces on its own synthetic data (event/finding counts above, and
   the test suite), which anyone can reproduce with the commands given.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,2 @@
+# No Python dependencies: simulator, detector and tests are stdlib-only.
+# The .kql files run in Microsoft Sentinel / Log Analytics.

@@ -1,0 +1,70 @@
+// =============================================================================
+// Detection: Impossible travel between successful sign-ins
+// Purpose:   Flag a user who successfully signs in from two locations so far
+//            apart that travelling between them in the elapsed time would
+//            require an implausible speed. This can indicate stolen
+//            credentials or a stolen session token being used elsewhere.
+// MITRE ATT&CK: T1078 Valid Accounts (use of a legitimate account from an
+//            unexpected location); related: T1550 Use Alternate
+//            Authentication Material when a stolen token is replayed.
+// Required tables: SigninLogs (Microsoft Entra ID sign-in logs).
+//            Key columns: TimeGenerated, UserPrincipalName, IPAddress,
+//            ResultType, LocationDetails (city/country/geoCoordinates).
+//            Note: geoCoordinates availability depends on log enrichment in
+//            the tenant; if absent, fall back to city/country change within
+//            a short window and accept more false positives.
+// Tuning notes:
+//   - MaxPlausibleSpeedKmh / MinDistanceKm are lab values. VPNs, corporate
+//     egress points, mobile carrier NAT, and shared accounts are the usual
+//     false-positive sources — allowlist known VPN egress IPs/locations.
+//   - Ignore very short hops (MinDistanceKm) where IP geolocation error
+//     dominates, and consider requiring different countries.
+//   - Entra ID Protection already computes a risk-based impossible-travel
+//     signal; this query is a transparent, tunable complement, not a
+//     replacement for it.
+// Scope note: Lab/portfolio query; not run against a live Sentinel workspace.
+// =============================================================================
+
+let MaxPlausibleSpeedKmh = 900.0;   // faster than a commercial flight, sustained
+let MinDistanceKm = 500.0;
+let Lookback = 1d;
+SigninLogs
+| where TimeGenerated > ago(Lookback)
+| where ResultType == 0  // successful sign-ins only
+| extend
+    Latitude = todouble(LocationDetails.geoCoordinates.latitude),
+    Longitude = todouble(LocationDetails.geoCoordinates.longitude),
+    City = tostring(LocationDetails.city),
+    Country = tostring(LocationDetails.countryOrRegion)
+| where isnotnull(Latitude) and isnotnull(Longitude)
+| sort by UserPrincipalName asc, TimeGenerated asc
+| extend
+    PrevTime = prev(TimeGenerated),
+    PrevLatitude = prev(Latitude),
+    PrevLongitude = prev(Longitude),
+    PrevCity = prev(City),
+    PrevCountry = prev(Country),
+    PrevIPAddress = prev(IPAddress),
+    PrevUser = prev(UserPrincipalName)
+| where PrevUser == UserPrincipalName and isnotnull(PrevTime)
+| extend
+    DistanceKm = geo_distance_2points(Longitude, Latitude, PrevLongitude, PrevLatitude) / 1000.0,
+    ElapsedHours = datetime_diff('second', TimeGenerated, PrevTime) / 3600.0
+| where DistanceKm >= MinDistanceKm and ElapsedHours > 0
+| extend ImpliedSpeedKmh = DistanceKm / ElapsedHours
+| where ImpliedSpeedKmh > MaxPlausibleSpeedKmh
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    FromCity = PrevCity,
+    FromCountry = PrevCountry,
+    FromIPAddress = PrevIPAddress,
+    ToCity = City,
+    ToCountry = Country,
+    ToIPAddress = IPAddress,
+    DistanceKm = round(DistanceKm, 1),
+    ElapsedHours = round(ElapsedHours, 2),
+    ImpliedSpeedKmh = round(ImpliedSpeedKmh, 1),
+    DetectionName = "Impossible travel",
+    MitreTechnique = "T1078"
+| order by ImpliedSpeedKmh desc

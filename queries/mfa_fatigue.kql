@@ -1,0 +1,71 @@
+// =============================================================================
+// Detection: MFA fatigue (push-notification spamming)
+// Purpose:   Flag accounts receiving many MFA challenges that are denied or
+//            time out in a short window, especially when a success follows.
+//            Attackers with a stolen password spam push prompts hoping the
+//            user approves one just to make them stop.
+// MITRE ATT&CK: T1621 Multi-Factor Authentication Request Generation
+//            (under T1110/T1078 credential-access chains in practice).
+// Required tables: SigninLogs (Microsoft Entra ID sign-in logs).
+//            Key columns: TimeGenerated, UserPrincipalName, IPAddress,
+//            ResultType, AuthenticationRequirement, Status.failureReason.
+//            Common codes to verify in your tenant: 500121 = MFA failed /
+//            authentication failed during strong auth; 50074 = strong
+//            authentication required. Exact failure reasons for a denied
+//            push vary by MFA method, so validate before alerting.
+// Tuning notes:
+//   - DeniedThreshold / Window are lab values. Legitimate causes include a
+//     user with a new phone, clock skew on TOTP, or repeated app retries.
+//   - The SuccessAfterDenials flag is the highest-value triage signal:
+//     a burst of denials followed by a success from a new IP/device.
+//   - Pair with number-matching / additional context in Microsoft
+//     Authenticator and phishing-resistant MFA where possible; detection
+//     is a backstop, not the primary control.
+//   - Consider also alerting on denials alone at a higher threshold, since
+//     the attack may still be in progress before any success.
+// Scope note: Lab/portfolio query; not run against a live Sentinel workspace.
+// =============================================================================
+
+let DeniedThreshold = 5;
+let Window = 30m;
+let Lookback = 1d;
+let MfaFailureCodes = dynamic([500121, 50074]);
+SigninLogs
+| where TimeGenerated > ago(Lookback)
+| extend FailureReason = tostring(Status.failureReason)
+| where ResultType in (MfaFailureCodes)
+    or FailureReason has_any ("MFA denied", "denied the notification", "strong authentication")
+| summarize
+    MfaFailureCount = count(),
+    FirstFailure = min(TimeGenerated),
+    LastFailure = max(TimeGenerated),
+    SourceIPs = make_set(IPAddress, 10)
+    by UserPrincipalName, bin(TimeGenerated, Window)
+| where MfaFailureCount >= DeniedThreshold
+// Did the account then sign in successfully within an hour after the burst?
+| join kind=leftouter (
+    SigninLogs
+    | where TimeGenerated > ago(Lookback)
+    | where ResultType == 0
+    | project SuccessTime = TimeGenerated, UserPrincipalName, SuccessIPAddress = IPAddress
+) on UserPrincipalName
+| extend SuccessAfterDenials = isnotnull(SuccessTime)
+        and SuccessTime between (LastFailure .. LastFailure + 1h)
+| summarize
+    MfaFailureCount = max(MfaFailureCount),
+    FirstFailure = min(FirstFailure),
+    LastFailure = max(LastFailure),
+    SuccessAfterDenials = max(toint(SuccessAfterDenials)) == 1,
+    SuccessIPAddress = take_anyif(SuccessIPAddress, SuccessAfterDenials)
+    by UserPrincipalName, TimeGenerated
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    MfaFailureCount,
+    FirstFailure,
+    LastFailure,
+    SuccessAfterDenials,
+    SuccessIPAddress,
+    DetectionName = "MFA fatigue",
+    MitreTechnique = "T1621"
+| order by SuccessAfterDenials desc, MfaFailureCount desc

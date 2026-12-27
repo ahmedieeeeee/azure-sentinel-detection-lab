@@ -1,0 +1,72 @@
+// =============================================================================
+// Detection: Brute-force sign-in attempts against Microsoft Entra ID
+// Purpose:   Surface accounts/IPs with many failed sign-ins in a short window,
+//            which can indicate password guessing / brute force. A success
+//            shortly after a burst of failures is especially suspicious and
+//            should be triaged first (see the SuccessAfterFailures flag).
+// MITRE ATT&CK: T1110 Brute Force (T1110.001 Password Guessing)
+// Required tables: SigninLogs (Microsoft Entra ID sign-in logs, via the
+//            Microsoft Entra ID connector in Microsoft Sentinel).
+//            Key columns: TimeGenerated, UserPrincipalName, IPAddress,
+//            ResultType (0 = success; e.g. 50126 = invalid credentials),
+//            LocationDetails, AppDisplayName.
+// Tuning notes:
+//   - FailureThreshold / Window are lab values. Baseline per-tenant first:
+//     busy help-desk periods, expired passwords, and service accounts can
+//     generate legitimate failure bursts.
+//   - Consider grouping by IPAddress alone as a second variant to catch
+//     password spraying (few failures per user, many users per IP) — that
+//     is a related but distinct pattern (T1110.003) not covered here.
+//   - Exclude known vulnerability scanners / pen-test source IPs via a
+//     watchlist before alerting, and suppress known service accounts.
+//   - In production, run as a scheduled analytics rule (e.g. every 15 min
+//     over a 1 h lookback) and map UserPrincipalName / IPAddress as entities.
+// Scope note: This query was written for a lab/portfolio project and has not
+//            been run against a live Sentinel workspace. Validate column
+//            names and ResultType codes against your tenant before use.
+// =============================================================================
+
+let FailureThreshold = 10;
+let Window = 10m;
+let Lookback = 1d;
+SigninLogs
+| where TimeGenerated > ago(Lookback)
+| extend IsFailure = ResultType != 0
+// Bucket failures into fixed windows per user + source IP.
+| where IsFailure
+| summarize
+    FailureCount = count(),
+    FirstFailure = min(TimeGenerated),
+    LastFailure = max(TimeGenerated),
+    DistinctApps = dcount(AppDisplayName),
+    FailureCodes = make_set(ResultType, 10)
+    by UserPrincipalName, IPAddress, bin(TimeGenerated, Window)
+| where FailureCount >= FailureThreshold
+// Check whether the same user then succeeded from the same IP within 30 min.
+| join kind=leftouter (
+    SigninLogs
+    | where TimeGenerated > ago(Lookback)
+    | where ResultType == 0
+    | project SuccessTime = TimeGenerated, UserPrincipalName, IPAddress
+) on UserPrincipalName, IPAddress
+| extend SuccessAfterFailures = isnotnull(SuccessTime)
+        and SuccessTime between (LastFailure .. LastFailure + 30m)
+| summarize
+    FailureCount = max(FailureCount),
+    FirstFailure = min(FirstFailure),
+    LastFailure = max(LastFailure),
+    DistinctApps = max(DistinctApps),
+    SuccessAfterFailures = max(toint(SuccessAfterFailures)) == 1
+    by UserPrincipalName, IPAddress, TimeGenerated
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    IPAddress,
+    FailureCount,
+    FirstFailure,
+    LastFailure,
+    DistinctApps,
+    SuccessAfterFailures,
+    DetectionName = "Brute force sign-ins",
+    MitreTechnique = "T1110.001"
+| order by SuccessAfterFailures desc, FailureCount desc

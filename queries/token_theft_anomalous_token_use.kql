@@ -1,0 +1,68 @@
+// =============================================================================
+// Detection: Token theft / anomalous token (session) use
+// Purpose:   Flag the same session/token being used from multiple IPs,
+//            devices, or countries in a short window — a sign the session
+//            token may have been stolen and replayed (e.g. via adversary-
+//            in-the-middle phishing) rather than the password being guessed.
+//            MFA does not help here: the replayed token is already
+//            post-authentication.
+// MITRE ATT&CK: T1550.001 Application Access Token (Use Alternate
+//            Authentication Material); related: T1539 Steal Web Session
+//            Cookie, T1078 Valid Accounts.
+// Required tables: SigninLogs (Microsoft Entra ID sign-in logs).
+//            Key columns: TimeGenerated, UserPrincipalName, IPAddress,
+//            SessionId / UniqueTokenIdentifier (availability varies by log
+//            type and tenant configuration — verify which identifier your
+//            workspace exposes), DeviceDetail.deviceId, LocationDetails,
+//            ResultType, ConditionalAccessStatus, RiskLevelDuringSignIn.
+//            AADNonInteractiveUserSignInLogs can add token-refresh events.
+// Tuning notes:
+//   - Legitimate causes: IP changes on mobile networks, VPN reconnects,
+//     device switching mid-session. Requiring >= 2 countries, or a new
+//     device + new IP together, cuts most noise at some detection cost.
+//   - Token binding / Continuous Access Evaluation / Conditional Access
+//     policies that re-evaluate on IP change reduce the value of a stolen
+//     token; this detection is for when those controls are absent/bypassed.
+//   - Response usually means revoking sessions/refresh tokens and forcing
+//     re-authentication, not just a password reset.
+// Scope note: Lab/portfolio query; not run against a live Sentinel workspace.
+//            Confirm the session/token identifier column in your tenant —
+//            if none is populated, this pattern cannot run as written.
+// =============================================================================
+
+let Window = 2h;
+let Lookback = 1d;
+SigninLogs
+| where TimeGenerated > ago(Lookback)
+| where ResultType == 0
+| extend
+    TokenId = coalesce(tostring(UniqueTokenIdentifier), tostring(SessionId)),
+    DeviceId = tostring(DeviceDetail.deviceId),
+    Country = tostring(LocationDetails.countryOrRegion)
+| where isnotempty(TokenId)
+| summarize
+    EventCount = count(),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    DistinctIPs = dcount(IPAddress),
+    DistinctDevices = dcount(DeviceId),
+    DistinctCountries = dcount(Country),
+    IPAddresses = make_set(IPAddress, 10),
+    Countries = make_set(Country, 10)
+    by UserPrincipalName, TokenId, bin(TimeGenerated, Window)
+| where DistinctIPs >= 2 and (DistinctDevices >= 2 or DistinctCountries >= 2)
+| project
+    TimeGenerated,
+    UserPrincipalName,
+    TokenId,
+    EventCount,
+    FirstSeen,
+    LastSeen,
+    DistinctIPs,
+    DistinctDevices,
+    DistinctCountries,
+    IPAddresses,
+    Countries,
+    DetectionName = "Anomalous token use (possible token theft)",
+    MitreTechnique = "T1550.001"
+| order by DistinctCountries desc, DistinctIPs desc
